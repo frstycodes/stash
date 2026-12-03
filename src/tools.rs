@@ -110,8 +110,33 @@ pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Stash").join("tools")
 }
 
+/// yt-dlp to run: the folder build (`yt-dlp-<version>\yt-dlp.exe`, the newest one there),
+/// else the old single-file `yt-dlp.exe` from before Stash switched builds. The
+/// single-file build unpacks a whole Python into %TEMP% on every run, a second or more
+/// before it reads anything; the folder build starts at once.
 pub fn ytdlp_path() -> PathBuf {
+    onedir_ytdlp().unwrap_or_else(legacy_ytdlp)
+}
+
+fn legacy_ytdlp() -> PathBuf {
     dir().join("yt-dlp.exe")
+}
+
+/// The newest unpacked folder build, if any.
+fn onedir_ytdlp() -> Option<PathBuf> {
+    let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(dir())
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ver = name.strip_prefix("yt-dlp-")?.to_string();
+            let exe = e.path().join("yt-dlp.exe");
+            (e.path().is_dir() && !ver.ends_with(".unpack") && exe.is_file()).then_some((ver, exe))
+        })
+        .collect();
+    // tags are dates ("2026.11.23", "2026.11.23.1"): compare them number by number
+    found.sort_by_key(|(v, _)| v.split('.').map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>());
+    found.pop().map(|(_, exe)| exe)
 }
 
 /// The folder holding ffmpeg.exe and ffprobe.exe (yt-dlp's `--ffmpeg-location`).
@@ -121,6 +146,11 @@ pub fn ffmpeg_dir() -> PathBuf {
 
 pub fn has_ytdlp() -> bool {
     ytdlp_path().is_file()
+}
+
+/// Only the old single-file build is here: replace it with the folder build.
+fn ytdlp_outdated_build() -> bool {
+    onedir_ytdlp().is_none() && legacy_ytdlp().is_file()
 }
 
 pub fn has_ffmpeg() -> bool {
@@ -141,14 +171,18 @@ pub fn command(exe: &Path) -> tokio::process::Command {
 pub async fn ytdlp() -> Result<PathBuf, String> {
     let exe = ytdlp_path();
     if exe.is_file() {
-        update_later();
+        if ytdlp_outdated_build() {
+            migrate_later();
+        } else {
+            update_later();
+        }
         return Ok(exe);
     }
     let _g = LOCK.lock().await;
-    if !exe.is_file() {
+    if !has_ytdlp() {
         install_ytdlp().await?;
     }
-    Ok(exe)
+    Ok(ytdlp_path())
 }
 
 /// ffmpeg's folder, fetched first if it isn't here yet.
@@ -168,7 +202,7 @@ pub async fn update_all() -> Result<(), String> {
     let _g = LOCK.lock().await;
     let r = async {
         let latest = latest_ytdlp_tag().await?;
-        if !has_ytdlp() || installed_ytdlp().await.as_deref() != Some(latest.as_str()) {
+        if !has_ytdlp() || ytdlp_outdated_build() || installed_ytdlp().await.as_deref() != Some(latest.as_str()) {
             install_ytdlp().await?;
         } else {
             stamp();
@@ -229,6 +263,23 @@ fn update_later() {
     });
 }
 
+/// The old single-file build is in use: fetch the folder build now, in the background
+/// (it keeps working meanwhile).
+fn migrate_later() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    runtime().spawn(async {
+        if let Ok(_g) = LOCK.try_lock() {
+            if ytdlp_outdated_build() {
+                let _ = install_ytdlp().await;
+            }
+        }
+        STARTED.store(false, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
 fn stamp() {
     let _ = std::fs::write(dir().join("yt-dlp.checked"), now().to_string());
 }
@@ -279,22 +330,30 @@ pub async fn refresh_versions() {
     });
 }
 
+/// The folder build: `yt-dlp.exe` plus its `_internal` libraries, unpacked into
+/// `yt-dlp-<version>\`. A new version goes into its own folder (a running yt-dlp can't
+/// be moved), and older ones are cleared away once nothing runs from them.
+const YTDLP_ZIP: &str = "yt-dlp_win.zip";
+
 async fn install_ytdlp() -> Result<(), String> {
     let r = async {
         let tag = latest_ytdlp_tag().await?;
         let base = format!("{YTDLP_REPO}/releases/download/{tag}");
         let sums = text(&format!("{base}/SHA2-256SUMS")).await?;
-        let want = sum_for(&sums, "yt-dlp.exe").ok_or("The video tools' checksums are missing.")?;
+        let want = sum_for(&sums, YTDLP_ZIP).ok_or("The video tools' checksums are missing.")?;
         let d = dir();
         std::fs::create_dir_all(&d).map_err(|e| format!("Can't create {}: {e}", d.display()))?;
-        let tmp = d.join("yt-dlp.exe.download");
-        let got = fetch(&format!("{base}/yt-dlp.exe"), &tmp, "yt-dlp").await?;
+        let zip = d.join("yt-dlp.zip.download");
+        let got = fetch(&format!("{base}/{YTDLP_ZIP}"), &zip, "yt-dlp").await?;
         if !got.eq_ignore_ascii_case(&want) {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&zip);
             return Err("The video tools didn't match their published checksum, so they weren't kept.".into());
         }
-        replace(&tmp, &ytdlp_path())?;
+        let r = unzip_ytdlp(&zip, &d, &tag).await;
+        let _ = std::fs::remove_file(&zip);
+        r?;
         stamp();
+        clear_old_ytdlp();
         Ok(())
     }
     .await;
@@ -304,6 +363,52 @@ async fn install_ytdlp() -> Result<(), String> {
         edit(|s| s.ytdlp = v);
     }
     r
+}
+
+/// Unpack the folder build into `yt-dlp-<tag>\` (through a staging folder, so a half
+/// unpacked one is never picked).
+async fn unzip_ytdlp(zip: &Path, dir: &Path, tag: &str) -> Result<(), String> {
+    let staging = dir.join(format!("yt-dlp-{tag}.unpack"));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let out = command(&windows_tar()).arg("-xf").arg(zip).arg("-C").arg(&staging).output().await.map_err(|e| format!("Can't unpack the video tools: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("Can't unpack the video tools: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    // the exe may sit at the top or one folder down
+    let root = if staging.join("yt-dlp.exe").is_file() {
+        staging.clone()
+    } else {
+        std::fs::read_dir(&staging).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.join("yt-dlp.exe").is_file()).ok_or_else(|| {
+            let _ = std::fs::remove_dir_all(&staging);
+            "The video tools' download had no yt-dlp in it.".to_string()
+        })?
+    };
+    let dest = dir.join(format!("yt-dlp-{tag}"));
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::rename(&root, &dest).map_err(|e| format!("Can't install the video tools: {e}"))?;
+    let _ = std::fs::remove_dir_all(&staging);
+    Ok(())
+}
+
+/// Remove builds other than the newest: older folders and the old single file. One still
+/// running stays until next time.
+fn clear_old_ytdlp() {
+    let Some(keep) = onedir_ytdlp().and_then(|p| p.parent().map(Path::to_path_buf)) else { return };
+    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if p.is_dir() && name.starts_with("yt-dlp-") && p != keep {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+    let _ = std::fs::remove_file(legacy_ytdlp());
+    let _ = std::fs::remove_file(dir().join("yt-dlp.old.exe"));
+}
+
+fn windows_tar() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("tar.exe")
 }
 
 async fn install_ffmpeg() -> Result<(), String> {
@@ -352,8 +457,7 @@ async fn unzip_bin(zip: &Path, dir: &Path) -> Result<(), String> {
     let staging = dir.join("ffmpeg.unpack");
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("tar.exe");
-    let out = command(&tar)
+    let out = command(&windows_tar())
         .arg("-xf")
         .arg(zip)
         .arg("-C")
@@ -398,19 +502,6 @@ fn find_bin(dir: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Put a new file in place of an old one that may be running (Windows lets a running
-/// program be renamed, not replaced).
-fn replace(new: &Path, dest: &Path) -> Result<(), String> {
-    let old = dest.with_extension("old.exe");
-    let _ = std::fs::remove_file(&old);
-    if dest.exists() {
-        std::fs::rename(dest, &old).map_err(|e| format!("Can't update the video tools: {e}"))?;
-    }
-    std::fs::rename(new, dest).map_err(|e| format!("Can't install the video tools: {e}"))?;
-    let _ = std::fs::remove_file(&old);
-    Ok(())
 }
 
 /// The checksum for `file` in a `sha256sum`-style list.

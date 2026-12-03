@@ -408,10 +408,40 @@ pub fn worth_probing(link: &str) -> bool {
     SITES.iter().any(|s| host == *s || host.ends_with(&format!(".{s}")))
 }
 
+/// What yt-dlp read lately, by link: pasting the same link again (or reopening the
+/// sheet) shows it at once.
+static READ: Mutex<Vec<(String, std::time::Instant, Info)>> = Mutex::new(Vec::new());
+const READ_FOR: Duration = Duration::from_secs(10 * 60);
+
+fn remembered(link: &str) -> Option<Info> {
+    let mut r = READ.lock().unwrap();
+    r.retain(|(_, at, _)| at.elapsed() < READ_FOR);
+    r.iter().find(|(l, ..)| l == link).map(|(.., i)| i.clone())
+}
+
+fn remember(link: &str, info: &Info) {
+    let mut r = READ.lock().unwrap();
+    r.retain(|(l, at, _)| l != link && at.elapsed() < READ_FOR);
+    r.push((link.to_string(), std::time::Instant::now(), info.clone()));
+    if r.len() > 16 {
+        r.remove(0);
+    }
+}
+
 /// Read a page (off the UI thread): its video, and the playlist it's in, if any.
 pub async fn probe(link: &str) -> Result<Info, String> {
-    let exe = crate::tools::ytdlp().await?;
     let link = link.trim().to_string();
+    if let Some(info) = remembered(&link) {
+        return Ok(info);
+    }
+    let info = probe_now(&link).await?;
+    remember(&link, &info);
+    Ok(info)
+}
+
+async fn probe_now(link: &str) -> Result<Info, String> {
+    let exe = crate::tools::ytdlp().await?;
+    let link = link.to_string();
     // a video in a playlist ("watch?v=…&list=…"): read the whole list too, at the same time
     let in_list = reqwest::Url::parse(&link).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == "list"));
     let video = run_json(&exe, &["-J", "--no-playlist", "--flat-playlist"], &link);
@@ -935,18 +965,195 @@ fn mark_from_internet(path: &Path, url: &str) {
     let _ = std::fs::write(PathBuf::from(stream), zone);
 }
 
-/// Fetch a page's picture for the sheet: a small JPEG in the temp folder.
+/// One client for the sheet's quick reads (preview, pictures, storyboards): its
+/// connections are kept, so the picture comes over the link the preview opened.
+pub fn web() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Stash/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("http client")
+    })
+}
+
+/// Fetch a page's picture for the sheet: a small JPEG in the temp folder (a name of its
+/// own, as the preview's picture and the video's may come at once).
 pub async fn sheet_picture(url: &str) -> Option<PathBuf> {
-    let dest = std::env::temp_dir().join(format!("stash-video-{}.jpg", std::process::id()));
-    let r = reqwest::get(url).await.ok()?;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dest = std::env::temp_dir().join(format!("stash-video-{}-{}.jpg", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let r = web().get(url).send().await.ok()?.error_for_status().ok()?;
     let b = r.bytes().await.ok()?;
     std::fs::write(&dest, &b).ok()?;
     Some(dest)
 }
 
+/// What a page says about itself, read in a few hundred milliseconds while yt-dlp takes
+/// its seconds: enough to show the card (title, picture) before the qualities are in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Quick {
+    pub title: String,
+    pub uploader: Option<String>,
+    pub thumbnail: Option<String>,
+}
+
+/// The site's oEmbed answer for well-known video sites, else the page's own Open Graph
+/// tags. None when neither says anything (yt-dlp's answer still comes).
+pub async fn quick(link: &str) -> Option<Quick> {
+    let u = reqwest::Url::parse(link.trim()).ok()?;
+    let read = async {
+        if let Some(api) = oembed_api(&u) {
+            if let Some(q) = oembed(&api).await {
+                return Some(q);
+            }
+        }
+        open_graph(u.as_str()).await
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await.ok().flatten().filter(|q| !q.title.trim().is_empty())
+}
+
+/// The oEmbed endpoint for a link on a site that has one.
+fn oembed_api(u: &reqwest::Url) -> Option<String> {
+    let host = u.host_str()?.trim_start_matches("www.").trim_start_matches("m.").to_ascii_lowercase();
+    let on = |s: &str| host == s || host.ends_with(&format!(".{s}"));
+    let api = if on("youtube.com") || on("youtu.be") {
+        "https://www.youtube.com/oembed?format=json&url="
+    } else if on("vimeo.com") {
+        "https://vimeo.com/api/oembed.json?url="
+    } else if on("dailymotion.com") {
+        "https://www.dailymotion.com/services/oembed?format=json&url="
+    } else if on("soundcloud.com") {
+        "https://soundcloud.com/oembed?format=json&url="
+    } else if on("tiktok.com") {
+        "https://www.tiktok.com/oembed?url="
+    } else {
+        return None;
+    };
+    Some(format!("{api}{}", percent_encoding::utf8_percent_encode(u.as_str(), percent_encoding::NON_ALPHANUMERIC)))
+}
+
+async fn oembed(api: &str) -> Option<Quick> {
+    let v: Value = web().get(api).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+    Some(Quick { title: str_of(&v, "title")?, uploader: str_of(&v, "author_name"), thumbnail: str_of(&v, "thumbnail_url").filter(|t| t.starts_with("http")) })
+}
+
+/// The page's `og:` (or `twitter:`) tags, from at most its first 512 KB.
+async fn open_graph(link: &str) -> Option<Quick> {
+    use futures_util::StreamExt;
+    let r = web().get(link).header("Accept", "text/html").send().await.ok()?.error_for_status().ok()?;
+    let html_like = r.headers().get("content-type").and_then(|c| c.to_str().ok()).is_none_or(|c| c.contains("html"));
+    if !html_like {
+        return None;
+    }
+    let mut body = Vec::new();
+    let mut stream = r.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        body.extend_from_slice(&chunk);
+        // the tags live in <head>: stop once it's over
+        if body.len() > 512 * 1024 || find(&body, b"</head>").is_some() {
+            break;
+        }
+    }
+    parse_open_graph(&String::from_utf8_lossy(&body))
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// `<meta property="og:title" content="…">` and friends, in any attribute order.
+pub fn parse_open_graph(html: &str) -> Option<Quick> {
+    let mut tags: HashMap<String, String> = HashMap::new();
+    let lower = html.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(i) = lower[at..].find("<meta") {
+        let start = at + i;
+        let Some(end) = lower[start..].find('>').map(|e| start + e) else { break };
+        let tag = &html[start..end];
+        let key = attr(tag, "property").or_else(|| attr(tag, "name")).map(|k| k.to_ascii_lowercase());
+        if let (Some(k), Some(v)) = (key, attr(tag, "content")) {
+            tags.entry(k).or_insert(v);
+        }
+        at = end;
+    }
+    let get = |ks: &[&str]| ks.iter().find_map(|k| tags.get(*k).cloned()).map(|v| unescape(&v)).filter(|v| !v.trim().is_empty());
+    let title = get(&["og:title", "twitter:title"]).or_else(|| {
+        let i = lower.find("<title")?;
+        let open = i + lower[i..].find('>')? + 1;
+        let close = open + lower[open..].find("</title")?;
+        Some(unescape(html[open..close].trim())).filter(|t| !t.is_empty())
+    })?;
+    let thumbnail = get(&["og:image:secure_url", "og:image", "twitter:image"]).filter(|t| t.starts_with("http"));
+    let uploader = get(&["og:site_name", "author"]);
+    Some(Quick { title, uploader, thumbnail })
+}
+
+/// An attribute's value in a tag (`name="v"`, `name='v'`).
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(name) {
+        let at = from + i;
+        from = at + name.len();
+        // a whole attribute name, followed by =
+        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let rest = lower[from..].trim_start();
+        if !before_ok || !rest.starts_with('=') {
+            continue;
+        }
+        let vstart = tag.len() - rest.len() + 1;
+        let v = tag[vstart..].trim_start();
+        let q = v.chars().next()?;
+        if q == '"' || q == '\'' {
+            let body = &v[1..];
+            return body.find(q).map(|e| body[..e].to_string());
+        }
+        return Some(v.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_string());
+    }
+    None
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ")
+}
+
+impl Info {
+    /// The card from a quick read, before yt-dlp's answer: no qualities yet.
+    pub fn from_quick(link: &str, q: &Quick) -> Info {
+        Info { title: q.title.clone(), url: link.to_string(), uploader: q.uploader.clone(), thumbnail: q.thumbnail.clone(), ..Default::default() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_graph_tags() {
+        let html = r#"<html><head><title>Fallback</title>
+            <meta content="Big Buck Bunny &amp; friends" property="og:title">
+            <meta property='og:image' content='https://example.com/p.jpg'/>
+            <meta name="og:site_name" content="Blender"></head><body>"#;
+        let q = parse_open_graph(html).unwrap();
+        assert_eq!(q.title, "Big Buck Bunny & friends");
+        assert_eq!(q.thumbnail.as_deref(), Some("https://example.com/p.jpg"));
+        assert_eq!(q.uploader.as_deref(), Some("Blender"));
+        let q = parse_open_graph("<head><TITLE> Just a page </TITLE></head>").unwrap();
+        assert_eq!(q.title, "Just a page");
+        assert_eq!(q.thumbnail, None);
+        assert!(parse_open_graph("<p>nothing</p>").is_none());
+    }
+
+    #[test]
+    fn oembed_for_known_sites() {
+        let api = |l: &str| oembed_api(&reqwest::Url::parse(l).unwrap());
+        assert!(api("https://www.youtube.com/watch?v=aqz-KE-bpKQ").unwrap().starts_with("https://www.youtube.com/oembed?format=json&url=https%3A%2F%2F"));
+        assert!(api("https://youtu.be/aqz-KE-bpKQ").is_some());
+        assert!(api("https://vimeo.com/1084537").is_some());
+        assert!(api("https://example.com/video").is_none());
+    }
 
     #[test]
     fn progress_lines() {

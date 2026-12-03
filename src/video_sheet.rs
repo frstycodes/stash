@@ -48,6 +48,9 @@ pub enum Phase {
 
 pub struct Found {
     pub info: Info,
+    /// Only the page's quick read so far (title, picture): yt-dlp is still reading the
+    /// qualities.
+    pub reading: bool,
     pub picture: Option<Pixels>,
     /// The storyboard's sheets, as they arrive (after the card shows).
     pub frames: Vec<Option<Pixels>>,
@@ -67,6 +70,8 @@ pub struct State {
     peek: Option<Edge>,
     /// Wheel movement not yet a whole notch (touchpads send it in small bits).
     wheel: i32,
+    /// The field's length last time, to tell a paste (read at once) from typing.
+    typed: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,13 +82,16 @@ enum Edge {
 
 impl Default for State {
     fn default() -> Self {
-        State { link: String::new(), phase: Phase::Idle, quality: Quality::Best, whole_list: false, clip: None, drag: None, peek: None, wheel: 0 }
+        State { link: String::new(), phase: Phase::Idle, quality: Quality::Best, whole_list: false, clip: None, drag: None, peek: None, wheel: 0, typed: 0 }
     }
 }
 
 /// Bumps for every new link: an answer for an older one is dropped.
 static GEN: AtomicU64 = AtomicU64::new(0);
 static DONE: Mutex<Option<(u64, String, Result<Found, String>)>> = Mutex::new(None);
+/// A picture that came after its card (same generation): the link it's of, and
+/// whether it's the video's own (not the quick read's).
+static PICTURE: Mutex<Option<(u64, String, bool, Pixels)>> = Mutex::new(None);
 /// The storyboard sheets for a page read earlier (same generation).
 static FRAMES: Mutex<Option<(u64, Vec<Option<Pixels>>)>> = Mutex::new(None);
 
@@ -102,7 +110,12 @@ pub enum Hit {
 impl State {
     /// The field changed: read the page if it's one link to a page that may have a video.
     /// `wake` runs (on another thread) when the answer is in.
-    pub fn link_changed(&mut self, text: &str, wake: impl Fn() + Send + 'static) {
+    pub fn link_changed(&mut self, text: &str, wake: impl Fn() + Send + Sync + 'static) {
+        // a paste (or a drop) lands many characters at once: read it now; typing waits
+        // for a pause
+        let len = text.trim().len();
+        let pasted = len.abs_diff(self.typed) > 4;
+        self.typed = len;
         let words: Vec<&str> = text.split_whitespace().collect();
         let link = match words.as_slice() {
             [one] if video::worth_probing(one) => one.to_string(),
@@ -121,33 +134,59 @@ impl State {
         self.link = link.clone();
         self.phase = Phase::Looking;
         let generation = GEN.fetch_add(1, Ordering::Relaxed) + 1;
+        let wake = std::sync::Arc::new(wake);
         crate::tools::runtime().spawn(async move {
-            // wait for the typing (or a second paste) to settle
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            if GEN.load(Ordering::Relaxed) != generation {
+            if !pasted {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            let current = || GEN.load(Ordering::Relaxed) == generation;
+            if !current() {
                 return;
             }
-            let result = match video::probe(&link).await {
-                Ok(info) => {
-                    // picture and sound get joined by ffmpeg: fetch it now, while you choose
-                    if !crate::tools::has_ffmpeg() && !info.is_live {
-                        crate::tools::runtime().spawn(async { crate::tools::ffmpeg().await });
+            // yt-dlp takes seconds; the page's own quick answer shows the card meanwhile
+            let probing = link.clone();
+            let full = async move { video::probe(&probing).await };
+            tokio::pin!(full);
+            let first = tokio::select! {
+                biased;
+                r = &mut full => Some(r),
+                q = video::quick(&link) => {
+                    if let (Some(q), true) = (q, current()) {
+                        let info = Info::from_quick(&link, &q);
+                        let thumb = info.thumbnail.clone();
+                        *DONE.lock().unwrap() = Some((generation, link.clone(), Ok(Found { info, reading: true, picture: None, frames: Vec::new() })));
+                        wake();
+                        if let Some(url) = thumb {
+                            fetch_picture(generation, link.clone(), url, false, wake.clone());
+                        }
                     }
-                    let picture = match &info.thumbnail {
-                        Some(url) => picture(url).await,
-                        None => None,
-                    };
-                    Ok(Found { info, picture, frames: Vec::new() })
+                    None
                 }
-                Err(e) => Err(e),
             };
+            let result = match first {
+                Some(r) => r,
+                None => full.await,
+            };
+            if !current() {
+                return;
+            }
+            let result = result.map(|info| {
+                // picture and sound get joined by ffmpeg: fetch it now, while you choose
+                if !crate::tools::has_ffmpeg() && !info.is_live {
+                    crate::tools::runtime().spawn(async { crate::tools::ffmpeg().await });
+                }
+                if let Some(url) = info.thumbnail.clone() {
+                    fetch_picture(generation, link.clone(), url, true, wake.clone());
+                }
+                Found { info, reading: false, picture: None, frames: Vec::new() }
+            });
             let board = result.as_ref().ok().and_then(|f| f.info.storyboard.clone());
             *DONE.lock().unwrap() = Some((generation, link, result));
             wake();
             // then the frames for the clip previews, while you look at the card
             if let Some(b) = board {
                 let frames = futures_util::future::join_all(b.sheets.iter().enumerate().map(|(i, url)| sheet(url, i, b.width * b.cols))).await;
-                if GEN.load(Ordering::Relaxed) == generation {
+                if current() {
                     *FRAMES.lock().unwrap() = Some((generation, frames));
                     wake();
                 }
@@ -165,6 +204,12 @@ impl State {
                 changed = true;
             }
         }
+        if let Some((generation, link, own, px)) = PICTURE.lock().unwrap().take() {
+            if let (true, Phase::Found(f)) = (generation == current && link == self.link && (own || f_reading(&self.phase)), &mut self.phase) {
+                f.picture = Some(px);
+                changed = true;
+            }
+        }
         if let Some((generation, frames)) = FRAMES.lock().unwrap().take() {
             if let (true, Phase::Found(f)) = (generation == current, &mut self.phase) {
                 f.frames = frames;
@@ -175,8 +220,17 @@ impl State {
     }
 
     fn take_result(&mut self, result: Result<Found, String>) {
+        // the card already shows the quick read's picture: keep it until the video's own
+        // arrives
+        let shown = match &mut self.phase {
+            Phase::Found(f) => f.picture.take(),
+            _ => None,
+        };
         self.phase = match result {
-            Ok(f) => {
+            Ok(mut f) => {
+                if f.picture.is_none() {
+                    f.picture = shown;
+                }
                 self.quality = f.info.default_quality();
                 self.whole_list = f.info.only_playlist;
                 self.clip = None;
@@ -208,7 +262,7 @@ impl State {
 
     /// The qualities offered for this video.
     pub fn choices(&self) -> Vec<Quality> {
-        let Some(f) = self.found() else { return Vec::new() };
+        let Some(f) = self.found().filter(|f| !f.reading) else { return Vec::new() };
         Quality::ALL.into_iter().filter(|q| f.info.only_playlist || f.info.offers(*q)).collect()
     }
 
@@ -423,7 +477,7 @@ impl State {
     }
 
     pub fn hit(&self, x: f32, y: f32, w: f32, measure: &dyn Fn(&str) -> f32) -> Option<Hit> {
-        self.found()?;
+        self.found().filter(|f| !f.reading)?;
         if self.duration().is_some() {
             let cy = self.clip_cy();
             if self.active_clip().is_some() && x >= 24.0 && x < 24.0 + measure("Reset") + 4.0 && (y - (cy + 9.0)).abs() <= 9.0 {
@@ -505,16 +559,23 @@ impl State {
         }
         p.text(&meta.join(" · "), mx, y + 34.0, 12.0, REGULAR, paint::dim(), mw);
         let ext = self.quality.ext().to_uppercase();
-        let size = match (self.whole_list, self.active_clip(), info.size(self.quality)) {
+        let size = if f.reading { String::new() } else { match (self.whole_list, self.active_clip(), info.size(self.quality)) {
             (true, ..) => format!("Each as {ext}, in a folder named after the playlist"),
             (false, Some((a, b)), Some(s)) => format!("{ext} · {} clip · about {}", video::duration_text(b - a), paint::bytes(clip_size(s, a, b, info.duration))),
             (false, Some((a, b)), None) => format!("{ext} · {} clip", video::duration_text(b - a)),
             (false, None, Some(s)) => format!("{ext} · about {}", paint::bytes(s)),
             (false, None, None) => ext,
-        };
+        } };
         p.text(&size, mx, y + 53.0, 12.0, REGULAR, paint::dim(), mw);
 
         let measure = |t: &str| p.measure(t, 13.0, MEDIUM);
+        if f.reading {
+            // the qualities are still being read: say so where they'll be
+            let cy = TOP + CARD_H + 12.0 + crate::ui::SEG_H / 2.0;
+            p.text_mid("Quality", 24.0, cy, 13.0, REGULAR, paint::dim(), 80.0);
+            p.text_mid("Reading qualities…", 104.0, cy, 13.0, REGULAR, paint::faint(), w - 128.0);
+            return;
+        }
         let (rect, parts, qs) = self.quality_seg(&measure);
         p.text_mid("Quality", 24.0, rect.y + rect.h / 2.0, 13.0, REGULAR, paint::dim(), 80.0);
         let labels: Vec<&str> = qs.iter().map(|q| short(*q)).collect();
@@ -651,7 +712,7 @@ impl State {
 
 /// One storyboard sheet (the `i`th), decoded at its own size (`w` wide).
 async fn sheet(url: &str, i: usize, w: u32) -> Option<Pixels> {
-    let bytes = reqwest::get(url).await.ok()?.bytes().await.ok()?;
+    let bytes = video::web().get(url).send().await.ok()?.bytes().await.ok()?;
     let path = std::env::temp_dir().join(format!("stash-board-{}-{}-{i}.jpg", std::process::id(), GEN.load(Ordering::Relaxed)));
     std::fs::write(&path, &bytes).ok()?;
     tokio::task::spawn_blocking(move || {
@@ -692,6 +753,26 @@ fn short(q: Quality) -> &'static str {
         Quality::AudioMp3 => "MP3",
         q => q.label(),
     }
+}
+
+fn f_reading(p: &Phase) -> bool {
+    matches!(p, Phase::Found(f) if f.reading)
+}
+
+/// Fetch a card's picture on its own, so the card never waits for it.
+fn fetch_picture(generation: u64, link: String, url: String, own: bool, wake: std::sync::Arc<impl Fn() + Send + Sync + 'static>) {
+    crate::tools::runtime().spawn(async move {
+        if let Some(px) = picture(&url).await {
+            if GEN.load(Ordering::Relaxed) == generation {
+                let mut slot = PICTURE.lock().unwrap();
+                // the quick read's picture never replaces the video's own
+                if own || !slot.as_ref().is_some_and(|s| s.2) {
+                    *slot = Some((generation, link, own, px));
+                }
+                wake();
+            }
+        }
+    });
 }
 
 /// The picture, read by the shell (JPEG, WebP), for the sheet.
